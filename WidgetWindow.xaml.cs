@@ -27,9 +27,9 @@ public partial class WidgetWindow : Window
     private readonly Dictionary<string, DeviceSnapshot> devices = new();
     private readonly Dictionary<DeviceSource, DeviceReading[]> sourceReadings = new();
     private readonly HashSet<string> lowNotified = new();
-    private Forms.NotifyIcon? tray;
-    private System.Drawing.Icon? trayIcon;
-    private bool reading, rerun, quitting, firstRead = true;
+    private TrayIcon? tray;
+    private Forms.ContextMenuStrip? trayMenu;
+    private bool reading, rerun, quitting, taskbarFallback, firstRead = true;
     private DeviceSnapshot[] visibleDevices = [];
     private int failedSources;
     private DateTimeOffset? lastScan;
@@ -70,12 +70,27 @@ public partial class WidgetWindow : Window
         RestoreGlassAppearance();
         if (preview)
             return;
-        SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
+        SourceInitialized += (_, _) =>
+        {
+            var handle = new WindowInteropHelper(this).Handle;
+            HwndSource.FromHwnd(handle)?.AddHook(WindowMessage);
+            CreateTray(handle);
+        };
         Loaded += (_, _) =>
         {
             RestorePosition();
             ScheduleGlass();
+            _ = Dispatcher.InvokeAsync(() => tray?.EnsureRegistered(), DispatcherPriority.ApplicationIdle);
             _ = RefreshAsync();
+        };
+        StateChanged += (_, _) =>
+        {
+            if (taskbarFallback && WindowState != WindowState.Minimized)
+            {
+                taskbarFallback = false;
+                ShowInTaskbar = false;
+                ScheduleGlass();
+            }
         };
         LocationChanged += (_, _) => ScheduleGlass();
         SizeChanged += (_, _) => ScheduleGlass();
@@ -102,7 +117,6 @@ public partial class WidgetWindow : Window
         };
         refreshTimer.Start();
         Closing += HandleClosing;
-        CreateTray();
         foreach (var saved in settings.Devices.Where(entry => entry.Value.Pinned && entry.Value.LastName is not null))
         {
             var preference = saved.Value;
@@ -131,6 +145,11 @@ public partial class WidgetWindow : Window
 
     private IntPtr WindowMessage(IntPtr window, int message, IntPtr parameter, IntPtr data, ref bool handled)
     {
+        if (tray?.HandleMessage(message, parameter, data) == true)
+        {
+            handled = true;
+            return IntPtr.Zero;
+        }
         const int deviceChange = 0x219, powerBroadcast = 0x218;
         if ((message == deviceChange && parameter.ToInt64() == 7)
             || (message == powerBroadcast && parameter.ToInt64() is 7 or 18))
@@ -141,7 +160,7 @@ public partial class WidgetWindow : Window
         return IntPtr.Zero;
     }
 
-    private void CreateTray()
+    private void CreateTray(IntPtr handle)
     {
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("显示 / 收起桌面卡片", null, (_, _) => Dispatcher.InvokeAsync(ToggleVisibility));
@@ -149,21 +168,16 @@ public partial class WidgetWindow : Window
         menu.Items.Add("设置…", null, (_, _) => Dispatcher.InvokeAsync(() => { ShowCard(); OpenSettings(); }));
         menu.Items.Add("找回窗口", null, (_, _) => Dispatcher.InvokeAsync(FindCard));
         menu.Items.Add("退出", null, (_, _) => Dispatcher.InvokeAsync(Quit));
-        string executable = Path.Combine(AppContext.BaseDirectory, "BatteryWidget.exe");
-        if (File.Exists(executable))
-            trayIcon = System.Drawing.Icon.ExtractAssociatedIcon(executable);
-        tray = new() { Text = "外设电量", Icon = trayIcon ?? System.Drawing.SystemIcons.Information,
-            ContextMenuStrip = menu, Visible = true };
-        tray.MouseClick += (_, args) =>
-        {
-            if (args.Button == Forms.MouseButtons.Left)
-                _ = Dispatcher.InvokeAsync(ToggleVisibility);
-        };
+        menu.Closed += (_, _) => tray?.ReturnFocus();
+        trayMenu = menu;
+        tray = new(handle, () => Dispatcher.InvokeAsync(ToggleVisibility), point => menu.Show(point));
     }
 
     internal void ShowCard()
     {
         Show();
+        if (WindowState == WindowState.Minimized)
+            WindowState = WindowState.Normal;
         if (settingsWindow is not null)
             settingsWindow.Activate();
         else
@@ -177,10 +191,23 @@ public partial class WidgetWindow : Window
             settingsWindow.Activate();
             return;
         }
-        if (IsVisible)
-            Hide();
+        if (IsVisible && WindowState != WindowState.Minimized)
+            HideCard();
         else
             ShowCard();
+    }
+
+    private void HideCard()
+    {
+        if (tray?.EnsureRegistered() == true)
+        {
+            Hide();
+            return;
+        }
+        // Keep a taskbar button available when the shell cannot register the tray icon.
+        taskbarFallback = true;
+        ShowInTaskbar = true;
+        WindowState = WindowState.Minimized;
     }
 
     private void FindCard()
@@ -324,8 +351,8 @@ public partial class WidgetWindow : Window
             string label = DisplayName(reading.Id);
             if (warning.Part is not null)
                 label += $" · {warning.Part}";
-            tray.ShowBalloonTip(5000, "外设电量偏低", $"{label} 剩余 {warning.Percent}%",
-                Forms.ToolTipIcon.Warning);
+            if (!tray.ShowWarning("外设电量偏低", $"{label} 剩余 {warning.Percent}%"))
+                lowNotified.Remove(reading.Id);
         }
     }
 
@@ -445,7 +472,8 @@ public partial class WidgetWindow : Window
 
     private void RefreshGlass()
     {
-        if (!IsVisible || resize is not null || !IsLoaded || GlassMaterial.Opacity == 0)
+        if (!IsVisible || resize is not null || !IsLoaded || GlassMaterial.Opacity == 0
+            || WindowState == WindowState.Minimized)
             return;
         var origin = GlassSurface.PointToScreen(new Point());
         var end = GlassSurface.PointToScreen(new Point(GlassSurface.ActualWidth, GlassSurface.ActualHeight));
@@ -545,7 +573,7 @@ public partial class WidgetWindow : Window
     }
 
     private void RefreshClick(object sender, RoutedEventArgs e) => _ = RefreshAsync();
-    private void HideClick(object sender, RoutedEventArgs e) => Hide();
+    private void HideClick(object sender, RoutedEventArgs e) => HideCard();
 
     private void MenuClick(object sender, RoutedEventArgs e)
     {
@@ -572,7 +600,7 @@ public partial class WidgetWindow : Window
             ApplyLayoutMode();
             UpdateRows();
         }));
-        menu.Items.Add(MenuAction("收起到托盘", Hide, glyph: "\uE921"));
+        menu.Items.Add(MenuAction("收起到托盘", HideCard, glyph: "\uE921"));
         menu.Items.Add(MenuDivider());
         menu.Items.Add(MenuAction("退出", Quit, glyph: "\uE8BB"));
         menu.IsOpen = true;
@@ -811,7 +839,7 @@ public partial class WidgetWindow : Window
         if (!quitting)
         {
             e.Cancel = true;
-            Hide();
+            HideCard();
         }
     }
 
@@ -824,13 +852,8 @@ public partial class WidgetWindow : Window
         deviceTimer.Stop();
         glassTimer.Stop();
         glassDebounce.Stop();
-        if (tray is not null)
-        {
-            tray.Visible = false;
-            tray.ContextMenuStrip?.Dispose();
-            tray.Dispose();
-        }
-        trayIcon?.Dispose();
+        trayMenu?.Dispose();
+        tray?.Dispose();
         Close();
     }
 

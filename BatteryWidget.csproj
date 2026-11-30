@@ -4,13 +4,16 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <AssemblyName>BatteryWidget</AssemblyName>
     <ApplicationIcon>BatteryWidget.ico</ApplicationIcon>
-    <Version>0.3.0</Version>
+    <Version>0.3.1</Version>
     <DebugType>embedded</DebugType>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="BatteryWidget.ico" LogicalName="BatteryWidget.TrayIcon.ico" />
+  </ItemGroup>
   <ItemGroup Condition="Exists('$(NetCoreTargetingPackRoot)/Microsoft.WindowsDesktop.App.Ref/8.0.12')">
     <KnownFrameworkReference Update="Microsoft.NETCore.App;Microsoft.WindowsDesktop.App;Microsoft.WindowsDesktop.App.WPF;Microsoft.WindowsDesktop.App.WindowsForms;Microsoft.AspNetCore.App"
                              TargetingPackVersion="8.0.12" />
