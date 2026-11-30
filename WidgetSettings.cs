@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
+using System.Globalization;
+using System.Windows.Media;
 using Microsoft.Win32;
 
 namespace BatteryWidget;
@@ -27,7 +29,13 @@ internal sealed class WidgetSettings
     public double? Top { get; set; }
     public double Width { get; set; } = 382;
     public double? Height { get; set; }
+    public double? CompactHeight { get; set; }
     public int OpacityPercent { get; set; } = 100;
+    public int GlassOpacityPercent { get; set; } = 100;
+    public string GlassColor { get; set; } = "#273148";
+    public bool CompactMode { get; set; }
+    public bool OnlineOnly { get; set; }
+    public bool HidePhones { get; set; }
     public int RefreshSeconds { get; set; } = 60;
     public bool ShowEarbudParts { get; set; } = true;
     public Dictionary<string, DevicePreference> Devices { get; set; } = new()
@@ -56,7 +64,12 @@ internal sealed class WidgetSettings
             settings.Width = Math.Clamp(settings.Width, MinimumWidth, MaximumWidth);
             if (settings.Height is double height)
                 settings.Height = Math.Clamp(height, MinimumHeight, MaximumHeight);
+            if (settings.CompactHeight is double compactHeight)
+                settings.CompactHeight = Math.Clamp(compactHeight, 130, MaximumHeight);
             settings.OpacityPercent = Math.Clamp(settings.OpacityPercent, MinimumOpacity, MaximumOpacity);
+            settings.GlassOpacityPercent = Math.Clamp(settings.GlassOpacityPercent, 0, 100);
+            if (!TryGlassColor(settings.GlassColor, out _))
+                settings.GlassColor = "#273148";
             settings.RefreshSeconds = Math.Clamp(settings.RefreshSeconds, MinimumRefresh, MaximumRefresh);
             if (!ThresholdOptions.Contains(settings.Threshold))
                 settings.Threshold = 20;
@@ -68,6 +81,18 @@ internal sealed class WidgetSettings
             return new();
         }
     }
+
+    internal static bool TryGlassColor(string? value, out Color color)
+    {
+        string hex = (value ?? "").Trim().TrimStart('#');
+        color = Color.FromRgb(39, 49, 72);
+        if (hex.Length != 6 || !uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint rgb))
+            return false;
+        color = Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
+        return true;
+    }
+
+    internal static string ColorHex(Color color) => $"#{color.R:X2}{color.G:X2}{color.B:X2}";
 
     internal bool Save()
     {
@@ -108,6 +133,7 @@ internal sealed class DevicePreference
     public string? Alias { get; set; }
     public bool Pinned { get; set; }
     public bool Hidden { get; set; }
+    public bool? CompactVisible { get; set; }
     public int Order { get; set; } = 1000;
     public string? LastName { get; set; }
     public DeviceKind LastKind { get; set; } = DeviceKind.Other;

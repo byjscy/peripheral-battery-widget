@@ -25,22 +25,28 @@ public partial class WidgetWindow : Window
     private readonly DispatcherTimer glassTimer = new() { Interval = TimeSpan.FromSeconds(3) };
     private readonly DispatcherTimer glassDebounce = new() { Interval = TimeSpan.FromMilliseconds(160) };
     private readonly Dictionary<string, DeviceSnapshot> devices = new();
+    private readonly Dictionary<DeviceSource, DeviceReading[]> sourceReadings = new();
     private readonly HashSet<string> lowNotified = new();
     private Forms.NotifyIcon? tray;
     private System.Drawing.Icon? trayIcon;
     private bool reading, rerun, quitting, firstRead = true;
     private DeviceSnapshot[] visibleDevices = [];
+    private int failedSources;
     private DateTimeOffset? lastScan;
     private ResizeGesture? resize;
     private SettingsWindow? settingsWindow;
+    private Brush menuSurface = Brushes.Black;
 
     private sealed record DeviceSnapshot(DeviceReading Reading, int? LastPercent = null, DateTimeOffset? ReadAt = null,
-        IReadOnlyList<BatteryPart>? LastParts = null);
+        IReadOnlyList<BatteryPart>? LastParts = null, DateTimeOffset? PartsReadAt = null);
     private sealed record PartRow(string Text, Brush Accent);
     private sealed record DeviceRow(string Id, string Name, string Subtitle, int? Percent, string AccessibleLevel,
-        Brush Accent, string Icon, string Tooltip, PartRow[] Parts)
+        Brush Accent, string Icon, string Tooltip, PartRow[] Parts, bool Compact)
     {
         public Visibility RingVisibility => Percent.HasValue || Parts.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        public Visibility DetailsVisibility => Compact ? Visibility.Collapsed : Visibility.Visible;
+        public Thickness RowPadding => Compact ? new(11, 3, 10, 3) : new(11, 7, 10, 7);
+        public double RingSize => Compact ? 34 : 44;
     }
     private sealed record ResizeGesture(string Edges, Point Cursor, Rect Bounds, DpiScale Dpi);
     private static readonly Brush Muted = (Brush)new BrushConverter().ConvertFromString("#A7B4C9")!;
@@ -59,9 +65,9 @@ public partial class WidgetWindow : Window
         MaxWidth = WidgetSettings.MaximumWidth;
         MaxHeight = WidgetSettings.MaximumHeight;
         Width = settings.Width;
-        if (settings.Height is double savedHeight)
-            SetManualHeight(savedHeight);
+        ApplyLayoutMode();
         Opacity = settings.OpacityPercent / 100.0;
+        RestoreGlassAppearance();
         if (preview)
             return;
         SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WindowMessage);
@@ -141,6 +147,7 @@ public partial class WidgetWindow : Window
         menu.Items.Add("显示 / 收起桌面卡片", null, (_, _) => Dispatcher.InvokeAsync(ToggleVisibility));
         menu.Items.Add("刷新电量", null, (_, _) => _ = Dispatcher.InvokeAsync(RefreshAsync));
         menu.Items.Add("设置…", null, (_, _) => Dispatcher.InvokeAsync(() => { ShowCard(); OpenSettings(); }));
+        menu.Items.Add("找回窗口", null, (_, _) => Dispatcher.InvokeAsync(FindCard));
         menu.Items.Add("退出", null, (_, _) => Dispatcher.InvokeAsync(Quit));
         string executable = Path.Combine(AppContext.BaseDirectory, "BatteryWidget.exe");
         if (File.Exists(executable))
@@ -176,6 +183,15 @@ public partial class WidgetWindow : Window
             ShowCard();
     }
 
+    private void FindCard()
+    {
+        settings.Left = settings.Top = null;
+        ShowCard();
+        UpdateLayout();
+        RestorePosition();
+        SaveSettings();
+    }
+
     private async Task RefreshAsync()
     {
         if (reading)
@@ -184,15 +200,19 @@ public partial class WidgetWindow : Window
             return;
         }
         reading = true;
+        failedSources = 0;
         RefreshButton.IsEnabled = false;
         StatusText.Text = "正在刷新…";
         try
         {
-            var results = await Task.Run(() => DeviceReader.ReadAsync());
+            var progress = new Progress<DeviceBatch>(ApplyBatch);
+            await DeviceReader.ReadAsync(progress: progress);
             if (quitting)
                 return;
-            lastScan = DateTimeOffset.Now;
-            ApplyReadings(results, notify: true);
+            if (failedSources == 3)
+                StatusText.Text = "刷新失败，可点击重试";
+            else if (failedSources > 0)
+                StatusText.Text = "部分设备读取超时或失败";
             if (firstRead && settings.Top is null)
                 _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(RestorePosition));
             firstRead = false;
@@ -214,6 +234,33 @@ public partial class WidgetWindow : Window
         }
     }
 
+    private void ApplyBatch(DeviceBatch batch)
+    {
+        if (quitting)
+            return;
+        if (batch.Readings is { } results)
+        {
+            sourceReadings[batch.Source] = results;
+            lastScan = DateTimeOffset.Now;
+        }
+        else
+        {
+            failedSources++;
+            var previous = sourceReadings.GetValueOrDefault(batch.Source) ?? batch.Source switch
+            {
+                DeviceSource.Mouse => [DeviceReader.Mouse],
+                DeviceSource.Keyboard => [DeviceReader.Keyboard],
+                _ => []
+            };
+            sourceReadings[batch.Source] = previous.Select(reading => reading with
+            {
+                State = LinkState.ReadFailed, Detail = "本轮未能读取", Percent = null,
+                Charging = null, Parts = null, SampledAt = null
+            }).ToArray();
+        }
+        ApplyReadings(DeviceReader.Merge(sourceReadings.Values.SelectMany(source => source)), notify: true);
+    }
+
     private void ApplyReadings(DeviceReading[] results, bool notify)
     {
         var updates = results.ToDictionary(device => device.Id);
@@ -223,19 +270,27 @@ public partial class WidgetWindow : Window
             if (!updates.ContainsKey(previous.Id))
                 updates.Add(previous.Id, previous with
                 {
-                    State = LinkState.Disconnected, Charging = null, Percent = null, Detail = null, Parts = null
+                    State = LinkState.Disconnected, Charging = null, Percent = null, Detail = null, Parts = null,
+                    SampledAt = null
                 });
         }
 
         foreach (var update in updates.Values)
         {
             devices.TryGetValue(update.Id, out var previous);
-            bool bluetoothCached = update.Transport == "蓝牙" && update.Detail is not null;
+            if (previous?.Reading == update)
+                continue;
             bool hasParts = update.Parts is { Count: > 0 };
-            DateTimeOffset? readAt = update.Percent.HasValue || hasParts
-                ? bluetoothCached ? null : lastScan : previous?.ReadAt;
-            devices[update.Id] = new(update, update.Percent ?? previous?.LastPercent, readAt,
-                hasParts ? update.Parts : previous?.LastParts);
+            bool freshLevel = update.State == LinkState.Connected && update.Percent.HasValue && !update.IsCached;
+            bool freshParts = update.State == LinkState.Connected && hasParts;
+            var sampleTime = update.SampledAt ?? lastScan;
+            bool newerLevel = freshLevel && (previous?.ReadAt is null || sampleTime >= previous.ReadAt);
+            bool newerParts = freshParts && (previous?.PartsReadAt is null || sampleTime >= previous.PartsReadAt);
+            devices[update.Id] = new(update,
+                newerLevel ? update.Percent : previous?.LastPercent ?? update.Percent,
+                newerLevel ? sampleTime : previous?.ReadAt,
+                newerParts ? update.Parts : previous?.LastParts ?? update.Parts,
+                newerParts ? sampleTime : previous?.PartsReadAt);
             if (settings.Devices.TryGetValue(update.Id, out var preference) && (preference.Hidden || preference.Pinned))
                 RememberDevice(preference, update);
             if (notify)
@@ -249,7 +304,7 @@ public partial class WidgetWindow : Window
         if (reading.State != LinkState.Connected)
             return;
         var levels = new List<(string? Part, int Percent, bool? Charging)>();
-        if (reading.Percent is int percent)
+        if (!reading.IsCached && reading.Percent is int percent)
             levels.Add((null, percent, reading.Charging));
         if (settings.ShowEarbudParts && reading.Parts is not null)
             levels.AddRange(reading.Parts.Select(part => ((string?)part.Label, part.Percent, part.Charging)));
@@ -279,62 +334,88 @@ public partial class WidgetWindow : Window
         visibleDevices = devices.Values.Where(device =>
         {
             var preference = settings.For(device.Reading.Id);
-            return !preference.Hidden && (preference.Pinned || device.Reading.State != LinkState.Disconnected);
+            return !preference.Hidden && (preference.Pinned || device.Reading.State != LinkState.Disconnected)
+                && (!settings.OnlineOnly || device.Reading.State is LinkState.Connected or LinkState.Unavailable)
+                && (!settings.HidePhones || device.Reading.Kind != DeviceKind.Phone)
+                && (!settings.CompactMode || IsCompactDevice(device.Reading.Id));
         }).OrderBy(device => settings.For(device.Reading.Id).Order)
           .ThenBy(device => device.Reading.Name, StringComparer.OrdinalIgnoreCase).ToArray();
         DeviceList.ItemsSource = visibleDevices.Select(MakeRow).ToArray();
         int online = visibleDevices.Count(device => device.Reading.State is LinkState.Connected or LinkState.Unavailable);
-        EmptyText.Text = settings.Devices.Values.Any(preference => preference.Hidden)
+        EmptyText.Text = settings.CompactMode ? "在设置里勾选精简模式下显示的设备"
+            : settings.Devices.Values.Any(preference => preference.Hidden)
             ? "右键卡片可重新添加设备" : "暂无可显示的设备";
         EmptyText.Visibility = visibleDevices.Length == 0 && lastScan.HasValue ? Visibility.Visible : Visibility.Collapsed;
         StatusText.Text = lastScan.HasValue ? $"更新于 {lastScan.Value:HH:mm:ss}" : "正在查找设备…";
+        StatusText.Visibility = settings.CompactMode ? Visibility.Collapsed : Visibility.Visible;
         if (tray is not null)
             tray.Text = "外设电量 · " + online.ToString(CultureInfo.CurrentCulture) + " 台在线";
+    }
+
+    private bool IsCompactDevice(string id)
+    {
+        var preference = settings.For(id);
+        var kind = devices.GetValueOrDefault(id)?.Reading.Kind ?? preference.LastKind;
+        return preference.CompactVisible ?? (id is DeviceReader.MouseId or DeviceReader.KeyboardId
+            || kind is DeviceKind.Keyboard or DeviceKind.Mouse);
     }
 
     private DeviceRow MakeRow(DeviceSnapshot snapshot)
     {
         var reading = snapshot.Reading;
-        bool isCurrent = reading.Percent.HasValue && reading.State == LinkState.Connected;
+        bool isCurrent = reading.Percent.HasValue && reading.State == LinkState.Connected && !reading.IsCached;
         bool partsCurrent = reading.Parts is { Count: > 0 } && reading.State == LinkState.Connected;
         int? percent = reading.Percent ?? (partsCurrent ? null : snapshot.LastPercent);
+        DateTimeOffset? partOrLevelTime = isCurrent || (!partsCurrent && percent.HasValue)
+            ? snapshot.ReadAt : snapshot.PartsReadAt;
         string state = reading.State switch
         {
             LinkState.Connected when reading.Charging == true => "充电中",
-            LinkState.Connected when reading.Detail is not null => reading.Detail,
+            LinkState.Connected when reading.IsCached => "系统缓存",
             LinkState.Connected when reading.Percent <= settings.Threshold => "低电量",
-            LinkState.Connected => "已连接",
-            LinkState.ReceiverOnly => "接收器已连接",
+            LinkState.Connected => "已读取",
+            LinkState.ReceiverOnly => "接收器在，设备未响应",
             LinkState.Unavailable => "电量不可用",
-            LinkState.Unknown => reading.Detail ?? "连接状态未知",
+            LinkState.Unknown when reading.IsCached => "缓存 · 连接未知",
+            LinkState.Unknown => "连接状态未知",
+            LinkState.ReadFailed => "暂未读到",
             _ => "未连接"
         };
         string subtitle = $"{reading.Transport}  ·  {state}";
         if ((snapshot.LastPercent.HasValue && !reading.Percent.HasValue && !partsCurrent)
             || (snapshot.LastParts is { Count: > 0 } && !partsCurrent && !reading.Percent.HasValue))
-            subtitle = $"{reading.Transport}  ·  上次电量" + (snapshot.ReadAt is DateTimeOffset at ? $"  {at:HH:mm}" : "");
+            subtitle = $"{state}  ·  上次" + (partOrLevelTime is DateTimeOffset at ? $" {at:HH:mm}" : "读数");
+        else if ((isCurrent || partsCurrent) && partOrLevelTime is DateTimeOffset sampled)
+            subtitle += $"  ·  {sampled:HH:mm}";
         string icon = reading.Kind switch
         {
             DeviceKind.Mouse => "M7,2 L11,2 C14,2 16,5 16,8 L16,14 C16,17 14,20 9,20 C4,20 2,17 2,14 L2,8 C2,5 4,2 7,2 Z M9,3 L9,8",
             DeviceKind.Keyboard => "M1,4 L21,4 21,16 1,16 Z M5,8 H6 M10,8 H11 M15,8 H16 M5,12 H6 M9,12 H16",
             DeviceKind.Audio => "M2,13 V10 C2,0 18,0 18,10 V13 M2,11 H5 V18 H2 Z M18,11 H15 V18 H18 Z",
+            DeviceKind.Phone => "M5,1 H15 V21 H5 Z M9,17 H11",
             _ => "M3,3 H17 V17 H3 Z M7,7 H13 V13 H7 Z"
         };
         string name = DisplayName(reading.Id);
         string tooltip = $"{name}\n{reading.Transport} · {state}";
-        if (snapshot.ReadAt is DateTimeOffset time)
+        if (partOrLevelTime is DateTimeOffset time)
             tooltip += $"\n{(isCurrent || partsCurrent ? "电量读取时间" : "上次读取时间")}  {time:MM-dd HH:mm:ss}";
         if (reading.Detail is not null && reading.Detail != state)
             tooltip += "\n" + reading.Detail;
         if (name != reading.Name)
             tooltip += "\n" + reading.Name;
         var parts = reading.Parts is { Count: > 0 } ? reading.Parts : snapshot.LastParts;
-        PartRow[] partRows = settings.ShowEarbudParts && parts is not null
+        PartRow[] partRows = !settings.CompactMode && settings.ShowEarbudParts && parts is not null
             ? parts.Select(part => new PartRow($"{part.Label} {part.Percent}%",
                 AccentFor(part.Percent, part.Charging, partsCurrent))).ToArray()
             : [];
+        if (settings.CompactMode && percent is null && parts is { Count: > 0 })
+        {
+            percent = parts.Min(part => part.Percent);
+            isCurrent = partsCurrent;
+            tooltip += "\n精简模式显示最低分项电量";
+        }
         return new(reading.Id, name, subtitle, percent, percent is int value ? $"电量 {value}%" : "电量暂无数据",
-            AccentFor(percent, reading.Charging, isCurrent), icon, tooltip, partRows);
+            AccentFor(percent, reading.Charging, isCurrent), icon, tooltip, partRows, settings.CompactMode);
     }
 
     private Brush AccentFor(int? percent, bool? charging, bool current) => !current || !percent.HasValue ? Muted
@@ -364,12 +445,51 @@ public partial class WidgetWindow : Window
 
     private void RefreshGlass()
     {
-        if (!IsVisible || resize is not null || !IsLoaded)
+        if (!IsVisible || resize is not null || !IsLoaded || GlassMaterial.Opacity == 0)
             return;
         var origin = GlassSurface.PointToScreen(new Point());
         var end = GlassSurface.PointToScreen(new Point(GlassSurface.ActualWidth, GlassSurface.ActualHeight));
         var region = new Int32Rect((int)origin.X, (int)origin.Y, (int)Math.Round(end.X - origin.X), (int)Math.Round(end.Y - origin.Y));
         Backdrop.Source = WidgetBackdrop.Capture(new WindowInteropHelper(this).Handle, region);
+    }
+
+    private void RestoreGlassAppearance()
+    {
+        _ = WidgetSettings.TryGlassColor(settings.GlassColor, out var color);
+        SetGlassAppearance(settings.GlassOpacityPercent, color);
+    }
+
+    private void SetGlassAppearance(int opacity, Color color)
+    {
+        static Color Tint(Color rgb, byte alpha, double shade)
+        {
+            return Color.FromArgb(alpha, (byte)(rgb.R * shade), (byte)(rgb.G * shade), (byte)(rgb.B * shade));
+        }
+
+        GlassMaterial.Opacity = opacity / 100.0;
+        GlassBase.Background = new SolidColorBrush(Tint(color, 238, 0.84));
+        GlassTint.Background = new LinearGradientBrush(new GradientStopCollection
+        {
+            new(Tint(color, 169, 1), 0), new(Tint(color, 199, 0.71), 0.58), new(Tint(color, 213, 0.60), 1)
+        }, new Point(0, 0), new Point(0.9, 1));
+        menuSurface = new SolidColorBrush(Color.FromArgb(249, (byte)(18 + color.R * 0.38),
+            (byte)(24 + color.G * 0.38), (byte)(33 + color.B * 0.38)));
+        ScheduleGlass();
+    }
+
+    private void ApplyLayoutMode()
+    {
+        MinHeight = settings.CompactMode ? 130 : WidgetSettings.MinimumHeight;
+        CardHeader.Margin = new Thickness(1, 0, 1, settings.CompactMode ? 6 : 12);
+        double? preferredHeight = settings.CompactMode ? settings.CompactHeight : settings.Height;
+        if (preferredHeight is double height)
+            SetManualHeight(height);
+        else
+        {
+            SizeToContent = SizeToContent.Height;
+            Height = double.NaN;
+            DeviceScroll.MaxHeight = 490;
+        }
     }
 
     private void SetManualHeight(double height)
@@ -441,18 +561,26 @@ public partial class WidgetWindow : Window
 
     private void ShowCardMenu(ContextMenu menu)
     {
-        menu.Items.Add(MenuAction("设置…", OpenSettings));
+        menu.Style = (Style)FindResource("WidgetMenu");
+        menu.Background = menuSurface;
+        menu.Items.Add(MenuAction("设置…", OpenSettings, glyph: "\uE713"));
         menu.Items.Add(AddDeviceMenu());
-        menu.Items.Add(MenuAction("刷新电量", () => _ = RefreshAsync()));
-        menu.Items.Add(MenuAction("收起到托盘", Hide));
-        menu.Items.Add(new Separator());
-        menu.Items.Add(MenuAction("退出", Quit));
+        menu.Items.Add(MenuAction("刷新电量", () => _ = RefreshAsync(), glyph: "\uE72C"));
+        menu.Items.Add(CheckItem("精简模式", settings.CompactMode, value =>
+        {
+            settings.CompactMode = value;
+            ApplyLayoutMode();
+            UpdateRows();
+        }));
+        menu.Items.Add(MenuAction("收起到托盘", Hide, glyph: "\uE921"));
+        menu.Items.Add(MenuDivider());
+        menu.Items.Add(MenuAction("退出", Quit, glyph: "\uE8BB"));
         menu.IsOpen = true;
     }
 
     private MenuItem AddDeviceMenu()
     {
-        var menu = new MenuItem { Header = "添加设备" };
+        var menu = MakeMenuItem("添加设备", "\uE710");
         foreach (string id in settings.Devices.Where(entry => entry.Value.Hidden).Select(entry => entry.Key)
             .OrderBy(DisplayName, StringComparer.CurrentCulture))
             menu.Items.Add(MenuAction(DisplayName(id), () =>
@@ -462,7 +590,7 @@ public partial class WidgetWindow : Window
                 SaveSettings();
             }));
         if (menu.Items.Count == 0)
-            menu.Items.Add(new MenuItem { Header = "暂无移除的设备", IsEnabled = false });
+            menu.Items.Add(MenuAction("暂无移除的设备", () => { }, enabled: false));
         return menu;
     }
 
@@ -510,8 +638,9 @@ public partial class WidgetWindow : Window
         bool startup = WidgetSettings.StartsWithWindows();
         var options = devices.Keys.Concat(settings.Devices.Where(entry => entry.Value.Hidden).Select(entry => entry.Key))
             .Distinct().OrderBy(id => settings.For(id).Order).ThenBy(DisplayName, StringComparer.CurrentCulture)
-            .Select(id => new SettingsWindow.DeviceOption(id, DisplayName(id), !settings.For(id).Hidden)).ToArray();
-        var dialog = new SettingsWindow(settings, startup, options, value => Opacity = value / 100.0) { Owner = this };
+            .Select(id => new SettingsWindow.DeviceOption(id, DisplayName(id), !settings.For(id).Hidden, IsCompactDevice(id))).ToArray();
+        var dialog = new SettingsWindow(settings, startup, options, value => Opacity = value / 100.0, SetGlassAppearance)
+            { Owner = this };
         settingsWindow = dialog;
         try
         {
@@ -522,19 +651,27 @@ public partial class WidgetWindow : Window
         {
             settingsWindow = null;
             Opacity = settings.OpacityPercent / 100.0;
+            RestoreGlassAppearance();
         }
     }
 
     private void ApplySettings(SettingsWindow.Changes changes, bool previousStartup)
     {
         settings.OpacityPercent = changes.Opacity;
-        Width = changes.Width;
+        settings.GlassOpacityPercent = changes.GlassOpacity;
+        settings.GlassColor = WidgetSettings.ColorHex(changes.GlassColor);
         if (changes.ResetHeight)
         {
-            SizeToContent = SizeToContent.Height;
-            Height = double.NaN;
-            DeviceScroll.MaxHeight = 490;
+            if (settings.CompactMode)
+                settings.CompactHeight = null;
+            else
+                settings.Height = null;
         }
+        settings.CompactMode = changes.Compact;
+        settings.OnlineOnly = changes.OnlineOnly;
+        settings.HidePhones = changes.HidePhones;
+        Width = changes.Width;
+        ApplyLayoutMode();
         settings.RefreshSeconds = changes.RefreshSeconds;
         refreshTimer.Interval = TimeSpan.FromSeconds(changes.RefreshSeconds);
         Topmost = settings.AlwaysOnTop = changes.Topmost;
@@ -543,7 +680,10 @@ public partial class WidgetWindow : Window
         settings.Threshold = changes.Threshold;
         settings.ShowEarbudParts = changes.EarbudParts;
         foreach (var option in changes.Devices)
+        {
             SetDeviceVisibility(option.Id, option.Visible);
+            settings.For(option.Id).CompactVisible = option.CompactVisible;
+        }
         UpdateRows();
         SaveSettings();
         if (previousStartup != changes.Startup)
@@ -560,7 +700,10 @@ public partial class WidgetWindow : Window
         if (((FrameworkElement)sender).DataContext is not DeviceRow row)
             return;
         var preference = settings.For(row.Id);
-        var menu = new ContextMenu { Placement = PlacementMode.MousePoint };
+        var menu = new ContextMenu
+        {
+            Placement = PlacementMode.MousePoint, Style = (Style)FindResource("WidgetMenu"), Background = menuSurface
+        };
         menu.Items.Add(MenuAction("重命名", () => EditName(row.Id, row.Name)));
         menu.Items.Add(CheckItem("断开后仍显示", preference.Pinned, value =>
         {
@@ -578,7 +721,7 @@ public partial class WidgetWindow : Window
             UpdateRows();
             SaveSettings();
         }));
-        menu.Items.Add(new Separator());
+        menu.Items.Add(MenuDivider());
         menu.Items.Add(AddDeviceMenu());
         menu.Items.Add(MenuAction("设置…", OpenSettings));
         menu.IsOpen = true;
@@ -620,17 +763,31 @@ public partial class WidgetWindow : Window
 
     private MenuItem CheckItem(string title, bool value, Action<bool> change)
     {
-        var item = new MenuItem { Header = title, IsCheckable = true, IsChecked = value };
+        var item = MakeMenuItem(title);
+        item.IsCheckable = true;
+        item.IsChecked = value;
         item.Click += (_, _) => { change(item.IsChecked); SaveSettings(); };
         return item;
     }
 
-    private static MenuItem MenuAction(string title, Action action, bool enabled = true)
+    private MenuItem MenuAction(string title, Action action, bool enabled = true, string? glyph = null)
     {
-        var item = new MenuItem { Header = title, IsEnabled = enabled };
+        var item = MakeMenuItem(title, glyph);
+        item.IsEnabled = enabled;
         item.Click += (_, _) => action();
         return item;
     }
+
+    private MenuItem MakeMenuItem(string title, string? glyph = null) => new()
+    {
+        Header = title,
+        Style = (Style)FindResource("WidgetMenuItem"),
+        Background = menuSurface,
+        Icon = glyph is null ? null : new TextBlock
+            { Text = glyph, FontFamily = new FontFamily("Segoe MDL2 Assets"), Foreground = Brushes.LightSteelBlue, FontSize = 13 }
+    };
+
+    private Separator MenuDivider() => new() { Style = (Style)FindResource("WidgetMenuSeparator") };
 
     private void SaveSettings()
     {
@@ -640,7 +797,11 @@ public partial class WidgetWindow : Window
             settings.Top = Top;
         }
         settings.Width = Width;
-        settings.Height = SizeToContent == SizeToContent.Manual && double.IsFinite(Height) ? Height : null;
+        double? height = SizeToContent == SizeToContent.Manual && double.IsFinite(Height) ? Height : null;
+        if (settings.CompactMode)
+            settings.CompactHeight = height;
+        else
+            settings.Height = height;
         if (!settings.Save())
             StatusText.Text = "无法保存设置";
     }

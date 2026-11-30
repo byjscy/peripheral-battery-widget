@@ -4,7 +4,7 @@
     <TargetFramework>net8.0-windows</TargetFramework>
     <AssemblyName>BatteryWidget</AssemblyName>
     <ApplicationIcon>BatteryWidget.ico</ApplicationIcon>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <DebugType>embedded</DebugType>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>

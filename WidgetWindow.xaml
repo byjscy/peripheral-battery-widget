@@ -7,6 +7,10 @@
         ShowInTaskbar="False" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display"
         FontFamily="Segoe UI, Microsoft YaHei UI">
   <Window.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <ResourceDictionary Source="WidgetMenus.xaml"/>
+      </ResourceDictionary.MergedDictionaries>
     <Style x:Key="HeaderButton" TargetType="Button">
       <Setter Property="Width" Value="32" />
       <Setter Property="Height" Value="32" />
@@ -48,23 +52,20 @@
       <EventSetter Event="DragDelta" Handler="ResizeMoved" />
       <EventSetter Event="DragCompleted" Handler="ResizeCompleted" />
     </Style>
+    </ResourceDictionary>
   </Window.Resources>
   <Grid x:Name="Panel" Background="Transparent" MouseRightButtonUp="CardMenuClick">
     <Grid x:Name="GlassSurface" Margin="4" SizeChanged="GlassSizeChanged">
-      <Border Background="#EE202738" CornerRadius="28"/>
+      <Grid x:Name="GlassMaterial" IsHitTestVisible="False">
+      <Border x:Name="GlassBase" Background="#EE202738" CornerRadius="28"/>
       <Image x:Name="Backdrop" Stretch="Fill" Opacity="0.81" IsHitTestVisible="False">
         <Image.Effect>
           <BlurEffect Radius="28" KernelType="Gaussian" RenderingBias="Performance" />
         </Image.Effect>
       </Image>
+      <Border x:Name="GlassTint" CornerRadius="28"/>
+      </Grid>
       <Border CornerRadius="28" BorderThickness="1" IsHitTestVisible="False">
-        <Border.Background>
-          <LinearGradientBrush StartPoint="0,0" EndPoint="0.9,1">
-            <GradientStop Color="#A9273148" Offset="0"/>
-            <GradientStop Color="#C7192234" Offset="0.58"/>
-            <GradientStop Color="#D5191F2F" Offset="1"/>
-          </LinearGradientBrush>
-        </Border.Background>
         <Border.BorderBrush>
           <LinearGradientBrush StartPoint="0,0" EndPoint="0.8,1">
             <GradientStop Color="#A5E7F0FF" Offset="0"/>
@@ -79,7 +80,7 @@
           <RowDefinition Height="*"/>
           <RowDefinition Height="Auto"/>
         </Grid.RowDefinitions>
-        <Grid Background="Transparent" MouseLeftButtonDown="DragHeader" Margin="1,0,1,12">
+        <Grid x:Name="CardHeader" Background="Transparent" MouseLeftButtonDown="DragHeader" Margin="1,0,1,12">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*"/>
             <ColumnDefinition Width="Auto"/>
@@ -91,7 +92,7 @@
                       Stroke="#D6E8FF" StrokeThickness="1.8" StrokeLineJoin="Round" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
               </Viewbox>
             </Border>
-            <TextBlock Text="外设电量" Margin="10,0,0,0" Foreground="#F5F8FD" FontSize="17" FontWeight="SemiBold"
+            <TextBlock x:Name="CardTitle" Text="外设电量" Margin="10,0,0,0" Foreground="#F5F8FD" FontSize="17" FontWeight="SemiBold"
                        VerticalAlignment="Center"/>
           </StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
@@ -113,7 +114,7 @@
             <ItemsControl x:Name="DeviceList">
               <ItemsControl.ItemTemplate>
                 <DataTemplate>
-                  <Border CornerRadius="20" Margin="0,0,0,7" Padding="11,7,10,7" Background="#24D7E3F7"
+                  <Border CornerRadius="20" Margin="0,0,0,7" Padding="{Binding RowPadding}" Background="#24D7E3F7"
                           BorderThickness="1" BorderBrush="#27E8F1FF" MouseRightButtonUp="DeviceMenuClick" ToolTip="{Binding Tooltip}">
                     <Grid>
                       <Grid.RowDefinitions>
@@ -135,9 +136,9 @@
                         <TextBlock Text="{Binding Name}" Foreground="#F6F8FD" FontSize="13" FontWeight="SemiBold"
                                    TextTrimming="CharacterEllipsis"/>
                         <TextBlock Text="{Binding Subtitle}" Foreground="#CCD6E7" FontSize="11" Margin="0,4,0,0"
-                                   TextTrimming="CharacterEllipsis"/>
+                                   TextTrimming="CharacterEllipsis" Visibility="{Binding DetailsVisibility}"/>
                       </StackPanel>
-                      <local:BatteryRing Grid.Column="2" Width="44" Height="44" Percent="{Binding Percent}" Accent="{Binding Accent}"
+                      <local:BatteryRing Grid.Column="2" Width="{Binding RingSize}" Height="{Binding RingSize}" Percent="{Binding Percent}" Accent="{Binding Accent}"
                                          Visibility="{Binding RingVisibility}"
                                          HorizontalAlignment="Right" AutomationProperties.Name="{Binding AccessibleLevel}"/>
                       <ItemsControl Grid.Row="1" Grid.ColumnSpan="3" ItemsSource="{Binding Parts}">

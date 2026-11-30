@@ -340,6 +340,8 @@ internal static class BluetoothReader
         {
             var upper when upper.Contains("MOUSE") => DeviceKind.Mouse,
             var upper when upper.Contains("KEYBOARD") => DeviceKind.Keyboard,
+            var upper when upper.Contains("IPHONE") || upper.Contains("手机") || upper.EndsWith(" PHONE", StringComparison.Ordinal)
+                => DeviceKind.Phone,
             var upper when upper.Contains("BUDS") || upper.Contains("HEAD") || upper.Contains("AIRPODS")
                 || upper.Contains("EARPHONE") || upper.Contains("耳机") => DeviceKind.Audio,
             _ => DeviceKind.Other
