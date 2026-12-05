@@ -47,3 +47,11 @@ dotnet publish -c Release -r win-x64 --no-self-contained -p:PublishSingleFile=tr
 使用 `--diagnose diagnostics.txt` 参数可以读取一轮设备状态并写入报告。
 
 本项目在开发过程中使用了 AI 辅助编写和整理文档。
+
+## 卸载（Windows）
+
+关闭程序，在解压的 `peripheral-battery-widget-main` 或克隆的 `peripheral-battery-widget` 文件夹中双击 [uninstall-peripheral-battery-widget.cmd](uninstall-peripheral-battery-widget.cmd)。先核对窗口里列出的完整路径，输入 `peripheral-battery-widget` 确认，直接回车即可取消。
+
+如果只下载了 `BatteryWidget.exe`，可以单独下载同版本的卸载程序，放到该文件旁边运行。
+
+卸载程序按本版本清单核对文件名和 SHA-256。自己改过的文件、个人数据、其他软件和共享环境均保留。原始 ZIP、Git 历史和目录也会保留。遇到文件占用会提示并保留卸载程序，关闭软件后可重试。
